@@ -1,0 +1,6 @@
+lead_time_days=14
+safety_buffer_days=21
+min_order_qty=50
+# PLACEHOLDER — replace with the real date the counted stock arrives/is counted
+inventory_as_of_date=2026-01-01
+inventory_as_of_count=100

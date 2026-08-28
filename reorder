@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Moto Reorder Alert - inventory tracker for a single product.
+
+Usage:
+  reorder status
+  reorder log <units_sold> [date]
+"""
+
+import math
+import os
+import sys
+from datetime import date, timedelta
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(BASE_DIR, "config.txt")
+LOG_PATH = os.path.join(BASE_DIR, "sales_log.txt")
+
+REQUIRED_CONFIG_KEYS = [
+    "lead_time_days",
+    "safety_buffer_days",
+    "min_order_qty",
+    "inventory_as_of_date",
+    "inventory_as_of_count",
+]
+
+
+def read_config():
+    if not os.path.exists(CONFIG_PATH):
+        sys.exit(f"Missing config.txt at {CONFIG_PATH}")
+
+    raw = {}
+    with open(CONFIG_PATH) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, _, value = line.partition("=")
+            raw[key.strip()] = value.strip()
+
+    missing = [k for k in REQUIRED_CONFIG_KEYS if k not in raw]
+    if missing:
+        sys.exit(f"config.txt is missing required key(s): {', '.join(missing)}")
+
+    try:
+        return {
+            "lead_time_days": int(raw["lead_time_days"]),
+            "safety_buffer_days": int(raw["safety_buffer_days"]),
+            "min_order_qty": int(raw["min_order_qty"]),
+            "inventory_as_of_date": date.fromisoformat(raw["inventory_as_of_date"]),
+            "inventory_as_of_count": int(raw["inventory_as_of_count"]),
+        }
+    except ValueError as e:
+        sys.exit(f"config.txt has a bad value: {e}")
+
+
+def read_sales_log():
+    sales = {}
+    if not os.path.exists(LOG_PATH):
+        return sales
+    with open(LOG_PATH) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            date_str, _, units_str = line.partition(",")
+            sales[date.fromisoformat(date_str.strip())] = int(units_str.strip())
+    return sales
+
+
+def write_sales_log(sales):
+    with open(LOG_PATH, "w") as f:
+        for d in sorted(sales):
+            f.write(f"{d.isoformat()},{sales[d]}\n")
+
+
+def trailing_average(sales, window_start, today):
+    num_days = (today - window_start).days + 1
+    total = sum(units for d, units in sales.items() if window_start <= d <= today)
+    return total / num_days
+
+
+def cmd_log(args):
+    if not args:
+        sys.exit("Usage: reorder log <units_sold> [date]")
+
+    try:
+        units_sold = int(args[0])
+    except ValueError:
+        sys.exit(f"units_sold must be a whole number, got: {args[0]!r}")
+    if units_sold < 0:
+        sys.exit("units_sold cannot be negative")
+
+    today = date.today()
+    if len(args) > 1:
+        try:
+            entry_date = date.fromisoformat(args[1])
+        except ValueError:
+            sys.exit(f"date must be in YYYY-MM-DD format, got: {args[1]!r}")
+    else:
+        entry_date = today
+
+    if entry_date > today:
+        sys.exit(
+            f"Cannot log a future date ({entry_date.isoformat()}). "
+            f"Today is {today.isoformat()}."
+        )
+
+    sales = read_sales_log()
+    sales[entry_date] = units_sold
+    write_sales_log(sales)
+    print(f"Logged {units_sold} units sold on {entry_date.isoformat()}.")
+
+
+def cmd_status():
+    config = read_config()
+    sales = read_sales_log()
+    today = date.today()
+
+    since_as_of = sum(
+        units
+        for d, units in sales.items()
+        if config["inventory_as_of_date"] <= d <= today
+    )
+    current_inventory = config["inventory_as_of_count"] - since_as_of
+    print(f"Current inventory: {current_inventory} units")
+
+    if not sales:
+        print("Avg daily sales (7d):  0.0")
+        print("Avg daily sales (30d): 0.0")
+        print("no sales logged yet, cannot estimate")
+        return
+
+    first_logged_date = min(sales)
+    window_start_7 = max(first_logged_date, today - timedelta(days=6))
+    window_start_30 = max(first_logged_date, today - timedelta(days=29))
+    avg_7 = trailing_average(sales, window_start_7, today)
+    avg_30 = trailing_average(sales, window_start_30, today)
+
+    print(f"Avg daily sales (7d):  {avg_7:.1f}")
+    print(f"Avg daily sales (30d): {avg_30:.1f}")
+
+    if avg_7 == 0:
+        print("no sales logged yet, cannot estimate")
+        return
+
+    days_remaining = math.floor(current_inventory / avg_7)
+    threshold = config["lead_time_days"] + config["safety_buffer_days"]
+    reorder_date = today + timedelta(days=days_remaining - threshold)
+
+    print(f"Estimated days of stock remaining: {days_remaining}")
+    print(
+        f"Reorder threshold: {threshold} days "
+        f"({config['lead_time_days']} lead time + {config['safety_buffer_days']} buffer)"
+    )
+
+    if reorder_date <= today:
+        print(f"ORDER NOW — you are past your reorder-by date (was {reorder_date.isoformat()})")
+    else:
+        print(f"Reorder by: {reorder_date.isoformat()}")
+
+    needed_units = 75 * avg_7
+    min_order_qty = config["min_order_qty"]
+    suggested_qty = max(
+        min_order_qty,
+        math.ceil(needed_units / min_order_qty) * min_order_qty,
+    )
+    print(f"Suggested order quantity: {suggested_qty} units")
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] == "status":
+        cmd_status()
+    elif args[0] == "log":
+        cmd_log(args[1:])
+    else:
+        sys.exit(f"Unknown command: {args[0]!r}\nUsage: reorder [status|log <units_sold> [date]]")
+
+
+if __name__ == "__main__":
+    main()
